@@ -9,6 +9,7 @@ on:
 jobs:
   core-tests:
     runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -18,13 +19,16 @@ jobs:
 
       - name: Run MirrorCore tests
         working-directory: MirrorCore
-        run: swift test -v
+        env:
+          NSUnbufferedIO: "YES"
+        run: perl -e 'alarm shift; exec @ARGV' 600 swift test -v
 
       - name: Check web/index.html sync
         run: python3 scripts/check_html_sync.py
 
   build-and-simulator:
     runs-on: macos-15
+    timeout-minutes: 40
     needs: core-tests
     steps:
       - name: Checkout
@@ -168,6 +172,13 @@ jobs:
             echo "Chrome not found, skipping viewer screenshot"
           fi
 
+      - name: Dump app log on failure
+        if: failure()
+        run: |
+          UDID="${{ steps.pick-sim.outputs.udid }}"
+          mkdir -p artifacts
+          xcrun simctl spawn "$UDID" log show --last 5m --predicate 'process == "USBMirror"' 2>&1 | tail -200 | tee artifacts/usbmirror-log.txt || true
+
       - name: Upload simulator verification artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -177,6 +188,7 @@ jobs:
 
   device-build:
     runs-on: macos-15
+    timeout-minutes: 30
     needs: core-tests
     steps:
       - name: Checkout

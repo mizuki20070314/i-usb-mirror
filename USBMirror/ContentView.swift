@@ -6,7 +6,25 @@ struct ContentView: View {
     @State private var addresses: [NetworkInterfaceAddress] = NetworkInfo.ipv4Addresses()
     @State private var showCopiedAlert = false
 
-    private let extensionBundleID = "com.example.usbmirror.broadcast"
+    private let extensionBundleID = ContentView.resolveBroadcastExtensionBundleID()
+
+    private static func resolveBroadcastExtensionBundleID() -> String {
+        if let plugInsURL = Bundle.main.builtInPlugInsURL,
+           let contents = try? FileManager.default.contentsOfDirectory(at: plugInsURL, includingPropertiesForKeys: nil) {
+            for url in contents where url.pathExtension == "appex" {
+                guard let pluginBundle = Bundle(url: url) else { continue }
+                let info = pluginBundle.infoDictionary
+                let ext = info?["NSExtension"] as? [String: Any]
+                let point = ext?["NSExtensionPointIdentifier"] as? String
+                if point == "com.apple.broadcast-services-upload",
+                   let bundleID = pluginBundle.bundleIdentifier {
+                    return bundleID
+                }
+            }
+        }
+        let mainID = Bundle.main.bundleIdentifier ?? "com.example.usbmirror"
+        return mainID + ".broadcast"
+    }
 
     var body: some View {
         NavigationView {

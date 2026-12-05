@@ -1,4 +1,4 @@
-import Foundation
+﻿import Foundation
 import Combine
 import MirrorCore
 
@@ -11,6 +11,7 @@ public final class DemoStreamService: ObservableObject {
     private let queue = DispatchQueue(label: "com.example.usbmirror.demo")
     private var frameIndex: UInt64 = 0
     private let lock = NSLock()
+    private var running = false
 
     public init(port: UInt16 = 8080) {
         let store = FrameStore(source: "demo")
@@ -20,30 +21,27 @@ public final class DemoStreamService: ObservableObject {
 
     public func start() {
         lock.lock()
-        if isRunning {
+        if running {
             lock.unlock()
             return
         }
-        isRunning = true
+        running = true
         frameIndex = 0
         lock.unlock()
 
         server.start()
         startTimer()
 
-        DispatchQueue.main.async {
-            self.objectWillChange.send()
-            self.isRunning = true
-        }
+        publishRunning(true)
     }
 
     public func stop() {
         lock.lock()
-        if !isRunning {
+        if !running {
             lock.unlock()
             return
         }
-        isRunning = false
+        running = false
         let timer = self.timer
         self.timer = nil
         lock.unlock()
@@ -51,9 +49,16 @@ public final class DemoStreamService: ObservableObject {
         timer?.cancel()
         server.stop()
 
-        DispatchQueue.main.async {
-            self.objectWillChange.send()
-            self.isRunning = false
+        publishRunning(false)
+    }
+
+    private func publishRunning(_ value: Bool) {
+        if Thread.isMainThread {
+            isRunning = value
+        } else {
+            DispatchQueue.main.async {
+                self.isRunning = value
+            }
         }
     }
 
@@ -71,11 +76,11 @@ public final class DemoStreamService: ObservableObject {
 
     private func generateFrame() {
         lock.lock()
-        let running = isRunning
+        let isActive = running
         let index = frameIndex
         frameIndex &+= 1
         lock.unlock()
-        guard running else { return }
+        guard isActive else { return }
 
         let options = TestPatternGenerator.Options(width: 720, height: 1280, frameIndex: index)
         guard let jpeg = TestPatternGenerator.generateJPEG(options: options, quality: 0.75) else { return }

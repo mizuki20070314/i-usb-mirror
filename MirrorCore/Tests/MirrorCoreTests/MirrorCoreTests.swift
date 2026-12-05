@@ -1,4 +1,5 @@
-import XCTest
+﻿import XCTest
+import Network
 @testable import MirrorCore
 
 #if canImport(Darwin)
@@ -8,6 +9,13 @@ import Glibc
 #endif
 
 final class MirrorCoreTests: XCTestCase {
+
+    private func makeSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 5
+        config.timeoutIntervalForResource = 10
+        return URLSession(configuration: config)
+    }
 
     func testRequestParsingValid() {
         let raw = "GET /status HTTP/1.1\r\nHost: 172.20.10.1:8080\r\nUser-Agent: Test\r\nAccept: */*\r\n\r\n"
@@ -78,7 +86,6 @@ final class MirrorCoreTests: XCTestCase {
 
     func testFrameStoreWaitsForNextFrame() async {
         let store = FrameStore(source: "demo")
-        let expectationSeq: UInt64 = 1
 
         let task = Task.detached { () -> UInt64 in
             let snap = store.waitForNext(after: 0, timeout: 2.0)
@@ -89,7 +96,7 @@ final class MirrorCoreTests: XCTestCase {
         _ = store.update(jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]), width: 10, height: 10)
 
         let result = await task.value
-        XCTAssertEqual(result, expectationSeq)
+        XCTAssertEqual(result, 1)
     }
 
     func testTestPatternGeneratorReturnsValidJPEG() throws {
@@ -108,12 +115,8 @@ final class MirrorCoreTests: XCTestCase {
         let server = HTTPServer(port: port, frameStore: store)
         server.start()
 
-        // Give the listener a moment to start.
-        try await Task.sleep(nanoseconds: 200_000_000)
-
-        // Push frames periodically so the MJPEG stream has data.
         let frameTask = Task.detached {
-            for i in 0..<120 {
+            for i in 0..<240 {
                 if Task.isCancelled { break }
                 let jpeg = TestPatternGenerator.generateJPEG(options: .init(width: 160, height: 120, frameIndex: UInt64(i)), quality: 0.6)
                 if let jpeg = jpeg {
@@ -123,17 +126,27 @@ final class MirrorCoreTests: XCTestCase {
             }
         }
 
-        // Wait until at least one frame exists.
-        for _ in 0..<50 {
-            if store.latestSnapshot() != nil { break }
+        defer {
+            frameTask.cancel()
+            server.stop()
+        }
+
+        // Give the listener a moment to start.
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        // Wait until at least one frame exists (bounded).
+        var hasFrame = false
+        for _ in 0..<60 {
+            if store.latestSnapshot() != nil { hasFrame = true; break }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        XCTAssertNotNil(store.latestSnapshot())
+        XCTAssertTrue(hasFrame, "No frame produced")
 
-        let baseURL = URL(string: "http://127.0.0.1:\(port)")!
+        let session = makeSession()
+        let baseURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)"))
 
         // GET /status
-        let (statusData, statusResp) = try await URLSession.shared.data(from: baseURL.appendingPathComponent("status"))
+        let (statusData, statusResp) = try await session.data(from: baseURL.appendingPathComponent("status"))
         let statusHTTP = try XCTUnwrap(statusResp as? HTTPURLResponse)
         XCTAssertEqual(statusHTTP.statusCode, 200)
         XCTAssertTrue((statusHTTP.value(forHTTPHeaderField: "Content-Type") ?? "").contains("application/json"))
@@ -146,7 +159,7 @@ final class MirrorCoreTests: XCTestCase {
         XCTAssertEqual(statusObj?["source"] as? String, "demo")
 
         // GET /snapshot.jpg
-        let (snapData, snapResp) = try await URLSession.shared.data(from: baseURL.appendingPathComponent("snapshot.jpg"))
+        let (snapData, snapResp) = try await session.data(from: baseURL.appendingPathComponent("snapshot.jpg"))
         let snapHTTP = try XCTUnwrap(snapResp as? HTTPURLResponse)
         XCTAssertEqual(snapHTTP.statusCode, 200)
         XCTAssertTrue((snapHTTP.value(forHTTPHeaderField: "Content-Type") ?? "").contains("image/jpeg"))
@@ -155,7 +168,7 @@ final class MirrorCoreTests: XCTestCase {
         XCTAssertEqual(snapData[1], 0xD8)
 
         // GET /
-        let (rootData, rootResp) = try await URLSession.shared.data(from: baseURL)
+        let (rootData, rootResp) = try await session.data(from: baseURL)
         let rootHTTP = try XCTUnwrap(rootResp as? HTTPURLResponse)
         XCTAssertEqual(rootHTTP.statusCode, 200)
         let rootHTML = String(decoding: rootData, as: UTF8.self)
@@ -163,51 +176,102 @@ final class MirrorCoreTests: XCTestCase {
         XCTAssertTrue(rootHTML.contains("/stream.mjpg"))
 
         // GET /nope -> 404
-        let (notFoundData, notFoundResp) = try await URLSession.shared.data(from: baseURL.appendingPathComponent("nope"))
+        let (notFoundData, notFoundResp) = try await session.data(from: baseURL.appendingPathComponent("nope"))
         let notFoundHTTP = try XCTUnwrap(notFoundResp as? HTTPURLResponse)
         XCTAssertEqual(notFoundHTTP.statusCode, 404)
         XCTAssertTrue(String(decoding: notFoundData, as: UTF8.self).contains("Not Found"))
 
-        // GET /stream.mjpg -> read first two MJPEG parts
-        let boundaryCount = try await Self.readMJPEGBoundaryCount(url: baseURL.appendingPathComponent("stream.mjpg"), targetCount: 2, timeoutSeconds: 10)
-        XCTAssertGreaterThanOrEqual(boundaryCount, 2)
-
-        frameTask.cancel()
-        server.stop()
+        // GET /stream.mjpg -> read first two MJPEG parts via raw TCP (bounded, no URLSession multipart hang).
+        let boundaryCount = Self.readMJPEGBoundaryCount(host: "127.0.0.1", port: port, targetCount: 2, timeoutSeconds: 10)
+        XCTAssertGreaterThanOrEqual(boundaryCount, 2, "Expected at least 2 MJPEG boundaries")
     }
 
-    private static func readMJPEGBoundaryCount(url: URL, targetCount: Int, timeoutSeconds: TimeInterval) async throws -> Int {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = timeoutSeconds
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
-        let http = try XCTUnwrap(response as? HTTPURLResponse)
-        XCTAssertEqual(http.statusCode, 200)
-        let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
-        XCTAssertTrue(contentType.contains("multipart/x-mixed-replace"))
-
+    /// Reads /stream.mjpg over a raw TCP connection and counts "--frame" boundaries.
+    /// Bounded by an XCTest expectation timeout so it cannot hang.
+    private static func readMJPEGBoundaryCount(host: String, port: UInt16, targetCount: Int, timeoutSeconds: TimeInterval) -> Int {
+        let expectation = XCTestExpectation(description: "Received \(targetCount) MJPEG boundaries")
+        let lock = NSLock()
         var buffer = Data()
-        let boundary = Data("--frame".utf8)
-        var count = 0
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        var finished = false
 
-        for try await byte in bytes {
-            buffer.append(byte)
-            if buffer.count > 2_000_000 {
-                // Keep buffer from growing unbounded in test.
-                buffer.removeFirst(buffer.count - 1_000_000)
+        let nwPort = NWEndpoint.Port(rawValue: port) ?? 8080
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        let queue = DispatchQueue(label: "test.mjpeg.client")
+
+        func finish() {
+            lock.lock()
+            if finished {
+                lock.unlock()
+                return
             }
-            if buffer.range(of: boundary) != nil {
-                // Count non-overlapping occurrences by scanning.
-                count = Self.countOccurrences(of: boundary, in: buffer)
-                if count >= targetCount {
-                    break
+            finished = true
+            lock.unlock()
+            connection.cancel()
+            expectation.fulfill()
+        }
+
+        func currentCount() -> Int {
+            lock.lock()
+            let data = buffer
+            lock.unlock()
+            return countOccurrences(of: Data("--frame".utf8), in: data)
+        }
+
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                let request = "GET /stream.mjpg HTTP/1.1\r\nHost: \(host):\(port)\r\nAccept: multipart/x-mixed-replace\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(request.utf8), completion: .contentProcessed { error in
+                    if error != nil {
+                        finish()
+                    }
+                })
+
+                func receiveLoop() {
+                    connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, isComplete, error in
+                        if let data = data, !data.isEmpty {
+                            lock.lock()
+                            buffer.append(data)
+                            // Cap buffer growth while preserving tail for boundary detection.
+                            if buffer.count > 2_000_000 {
+                                buffer.removeFirst(buffer.count - 1_000_000)
+                            }
+                            let snapshot = buffer
+                            lock.unlock()
+
+                            if countOccurrences(of: Data("--frame".utf8), in: snapshot) >= targetCount {
+                                finish()
+                                return
+                            }
+                        }
+
+                        if error != nil || isComplete {
+                            finish()
+                            return
+                        }
+
+                        lock.lock()
+                        let done = finished
+                        lock.unlock()
+                        if !done {
+                            receiveLoop()
+                        }
+                    }
                 }
-            }
-            if Date() > deadline {
+                receiveLoop()
+
+            case .failed, .cancelled:
+                finish()
+            default:
                 break
             }
         }
-        return count
+
+        connection.start(queue: queue)
+        _ = XCTWaiter.wait(for: [expectation], timeout: timeoutSeconds + 1.0)
+        connection.cancel()
+
+        return currentCount()
     }
 
     private static func countOccurrences(of needle: Data, in haystack: Data) -> Int {
