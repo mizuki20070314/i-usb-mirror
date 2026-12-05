@@ -1,0 +1,28 @@
+# macOS
+.DS_Store
+
+# Xcode / XcodeGen
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+DerivedData/
+build/
+*.ipa
+*.dSYM
+*.dSYM.zip
+
+# Swift Package Manager
+.build/
+.swiftpm/
+MirrorCore/.build/
+MirrorCore/.swiftpm/
+
+# CI artifacts
+/artifacts/
+
+# Python
+__pycache__/
+*.pyc
+
+# Temp
+_tmp_*

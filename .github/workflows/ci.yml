@@ -1,0 +1,221 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  core-tests:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run MirrorCore tests
+        working-directory: MirrorCore
+        run: swift test -v
+
+      - name: Check web/index.html sync
+        run: python3 scripts/check_html_sync.py
+
+  build-and-simulator:
+    runs-on: macos-15
+    needs: core-tests
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: List available simulators
+        run: xcrun simctl list devices available
+
+      - name: Pick iPhone simulator
+        id: pick-sim
+        run: |
+          UDID=$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devices', 'available', '-j']))
+          candidates = []
+          for runtime, devices in data.get('devices', {}).items():
+              if 'iOS' not in runtime:
+                  continue
+              for d in devices:
+                  if d.get('isAvailable') and d.get('name','').startswith('iPhone'):
+                      candidates.append((runtime, d['name'], d['udid']))
+          # Prefer newer runtime (last in dict usually), and prefer plain iPhone models.
+          if not candidates:
+              print('NO_SIMULATOR_FOUND', file=sys.stderr)
+              sys.exit(1)
+          # Pick the last runtime's first iPhone device.
+          runtime, name, udid = candidates[-1]
+          print(f'Selected: {name} ({runtime}) {udid}', file=sys.stderr)
+          print(udid)
+          PY
+          )
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+          echo "Selected simulator: $UDID"
+
+      - name: Boot simulator
+        run: |
+          UDID="${{ steps.pick-sim.outputs.udid }}"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          # Give SpringBoard a moment
+          sleep 5
+
+      - name: Build app for simulator
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project USBMirror.xcodeproj \
+            -scheme USBMirror \
+            -sdk iphonesimulator \
+            -destination "id=${{ steps.pick-sim.outputs.udid }}" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Install app on simulator
+        run: |
+          UDID="${{ steps.pick-sim.outputs.udid }}"
+          APP_PATH="build/Build/Products/Debug-iphonesimulator/USBMirror.app"
+          ls -la "$APP_PATH"
+          xcrun simctl install "$UDID" "$APP_PATH"
+
+      - name: Launch app in demo mode
+        run: |
+          UDID="${{ steps.pick-sim.outputs.udid }}"
+          xcrun simctl launch "$UDID" com.example.usbmirror -demo
+
+      - name: Wait for demo server
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8080/status > /tmp/status.json; then
+              echo "Server is up"
+              cat /tmp/status.json
+              exit 0
+            fi
+            echo "Waiting for server... ($i/60)"
+            sleep 1
+          done
+          echo "Server did not start in time" >&2
+          exit 1
+
+      - name: Verify endpoints
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+
+          echo "== /status =="
+          curl -sf http://127.0.0.1:8080/status | tee artifacts/status.json
+          python3 - <<'PY'
+          import json
+          data = json.load(open('artifacts/status.json'))
+          assert data.get('frames', 0) > 0, data
+          print('frames ok:', data['frames'])
+          PY
+
+          echo "== / =="
+          curl -sf http://127.0.0.1:8080/ | tee artifacts/index.html > /dev/null
+          grep -q "USB Mirror" artifacts/index.html
+          grep -q "/stream.mjpg" artifacts/index.html
+          echo "HTML markers ok"
+
+          echo "== /snapshot.jpg =="
+          curl -sf http://127.0.0.1:8080/snapshot.jpg -o artifacts/snapshot.jpg
+          python3 - <<'PY'
+          b = open('artifacts/snapshot.jpg','rb').read()
+          assert len(b) > 100, len(b)
+          assert b[:2] == b'\xff\xd8', b[:2]
+          print('snapshot ok:', len(b), 'bytes')
+          PY
+
+          echo "== /stream.mjpg (first ~3s) =="
+          curl --max-time 3 -s http://127.0.0.1:8080/stream.mjpg -o artifacts/stream.bin || true
+          python3 - <<'PY'
+          b = open('artifacts/stream.bin','rb').read()
+          count = b.count(b'--frame')
+          print('stream bytes:', len(b), 'boundary count:', count)
+          assert count >= 2, f'expected >=2 boundaries, got {count}'
+          PY
+
+      - name: Screenshot simulator
+        if: always()
+        run: |
+          UDID="${{ steps.pick-sim.outputs.udid }}"
+          mkdir -p artifacts
+          xcrun simctl io "$UDID" screenshot artifacts/sim.png || true
+
+      - name: Render viewer in headless Chrome
+        if: always()
+        run: |
+          mkdir -p artifacts
+          CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          if [ -x "$CHROME" ]; then
+            "$CHROME" --headless=new --no-sandbox --disable-gpu --screenshot=artifacts/viewer.png --window-size=1280,800 --virtual-time-budget=5000 http://127.0.0.1:8080/ || true
+          else
+            echo "Chrome not found, skipping viewer screenshot"
+          fi
+
+      - name: Upload simulator verification artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulator-verification
+          path: artifacts/
+
+  device-build:
+    runs-on: macos-15
+    needs: core-tests
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned device app
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project USBMirror.xcodeproj \
+            -scheme USBMirror \
+            -sdk iphoneos \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="build/Build/Products/Release-iphoneos/USBMirror.app"
+          ls -la "$APP_PATH"
+          ls -la "$APP_PATH/PlugIns/" || true
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r USBMirror-unsigned.ipa Payload
+          ls -lh USBMirror-unsigned.ipa
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: USBMirror-unsigned-ipa
+          path: USBMirror-unsigned.ipa
